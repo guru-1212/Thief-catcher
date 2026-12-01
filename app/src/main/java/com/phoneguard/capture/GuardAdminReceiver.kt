@@ -8,17 +8,22 @@ import android.content.Intent
 import android.os.UserHandle
 import android.provider.Settings
 import com.phoneguard.data.Prefs
+import com.phoneguard.data.TRIGGER_UNLOCK_AFTER_FAIL
 import com.phoneguard.data.TRIGGER_WRONG_PASSWORD
 
-/** Android calls this on every wrong PIN / pattern / password at the lock screen. */
+/** Android calls this on every wrong, and every correct, PIN / pattern / password at the lock screen. */
 class GuardAdminReceiver : DeviceAdminReceiver() {
 
     override fun onPasswordFailed(context: Context, intent: Intent, user: UserHandle) {
         val prefs = Prefs(context)
-        if (!prefs.protectionOn) return
-
         val dpm = context.getSystemService(DevicePolicyManager::class.java)
-        val attempts = runCatching { dpm.currentFailedPasswordAttempts }.getOrDefault(1)
+        val attempts = runCatching { dpm.currentFailedPasswordAttempts }.getOrDefault(prefs.failsBeforeUnlock + 1)
+
+        // Remember the count: Android resets its own counter when the phone is unlocked.
+        prefs.failsBeforeUnlock = attempts
+        prefs.lastFailAt = System.currentTimeMillis()
+
+        if (!prefs.protectionOn) return
         if (attempts < prefs.threshold) return
 
         // One photo per burst of attempts is enough; avoid starting the camera on every key press.
@@ -31,8 +36,27 @@ class GuardAdminReceiver : DeviceAdminReceiver() {
         context.startActivity(CaptureActivity.intent(context, TRIGGER_WRONG_PASSWORD, attempts))
     }
 
+    /**
+     * Correct PIN / pattern / password entered. If there were wrong tries just before, someone may have
+     * guessed the PIN: take a photo of who is now using the phone.
+     * Note: Android does not call this for fingerprint or face unlock.
+     */
+    override fun onPasswordSucceeded(context: Context, intent: Intent, user: UserHandle) {
+        val prefs = Prefs(context)
+        val fails = prefs.failsBeforeUnlock
+        val failAt = prefs.lastFailAt
+        prefs.failsBeforeUnlock = 0
+
+        if (!prefs.protectionOn || !prefs.unlockAlertOn) return
+        if (fails < prefs.threshold) return
+        if (System.currentTimeMillis() - failAt > UNLOCK_WINDOW_MS) return
+        if (!Settings.canDrawOverlays(context)) return
+        context.startActivity(CaptureActivity.intent(context, TRIGGER_UNLOCK_AFTER_FAIL, fails))
+    }
+
     companion object {
         private const val MIN_GAP_MS = 20_000L
+        private const val UNLOCK_WINDOW_MS = 30L * 60 * 1000
 
         fun component(context: Context) = ComponentName(context, GuardAdminReceiver::class.java)
     }

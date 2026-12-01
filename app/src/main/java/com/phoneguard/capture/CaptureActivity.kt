@@ -1,12 +1,10 @@
 package com.phoneguard.capture
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.Location
-import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -16,15 +14,12 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
-import androidx.core.location.LocationManagerCompat
 import androidx.lifecycle.lifecycleScope
 import com.phoneguard.GuardApp
-import com.phoneguard.data.EMAIL_OFF
-import com.phoneguard.data.EMAIL_PENDING
-import com.phoneguard.data.EmailWorker
+import com.phoneguard.data.AlertWorker
 import com.phoneguard.data.Intrusion
 import com.phoneguard.data.TRIGGER_TEST
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -34,8 +29,8 @@ import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 
 /**
- * Invisible screen opened over the lock screen. Takes one front-camera photo, reads the location,
- * saves the record, queues the email, and closes itself within a few seconds.
+ * Invisible screen opened over the lock screen (or right after unlock). Takes one photo, reads the location,
+ * saves the record, queues the alert, and closes itself within a few seconds.
  */
 class CaptureActivity : ComponentActivity() {
 
@@ -56,14 +51,18 @@ class CaptureActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             val time = System.currentTimeMillis()
-            // Location and photo at the same time; neither may take long, the screen must close fast.
-            val locationJob = CompletableDeferred<Location?>()
-            launch { locationJob.complete(withTimeoutOrNull(LOCATION_TIMEOUT_MS) { readLocation() }) }
+            // Location and photo at the same time; the screen must close fast.
+            val locationJob = async<Location?> {
+                withTimeoutOrNull(LOCATION_TIMEOUT_MS) { LocationHelper.read(this@CaptureActivity, FRESH_FIX_TIMEOUT_MS) }
+            }
             val photo = withTimeoutOrNull(PHOTO_TIMEOUT_MS) { takePhoto(time) }
             val location = locationJob.await()
 
             val app = application as GuardApp
-            val emailReady = app.prefs.emailReady()
+            val prefs = app.prefs
+            if (trigger != TRIGGER_TEST) prefs.lastAlertAt = time
+            val emailReady = prefs.emailReady()
+            val telegramReady = prefs.telegramReady()
             val id = app.db.intrusions().insert(
                 Intrusion(
                     time = time,
@@ -73,12 +72,14 @@ class CaptureActivity : ComponentActivity() {
                     latitude = location?.latitude,
                     longitude = location?.longitude,
                     accuracyMeters = location?.takeIf { it.hasAccuracy() }?.accuracy,
-                    emailStatus = if (emailReady) EMAIL_PENDING else EMAIL_OFF,
+                    emailStatus = AlertWorker.startStatus(emailReady),
+                    telegramStatus = AlertWorker.startStatus(telegramReady),
                 ),
             )
-            if (emailReady) EmailWorker.enqueue(applicationContext, id)
+            if (emailReady || telegramReady) AlertWorker.enqueue(applicationContext, id)
             finish()
-            overridePendingTransitionCompat()
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
         }
     }
 
@@ -89,7 +90,7 @@ class CaptureActivity : ComponentActivity() {
         val provider = suspendCancellableCoroutine<ProcessCameraProvider?> { cont ->
             val future = ProcessCameraProvider.getInstance(this)
             future.addListener(
-                { cont.resume(runCatching { future.get() }.getOrNull()) },
+                { if (cont.isActive) cont.resume(runCatching { future.get() }.getOrNull()) },
                 ContextCompat.getMainExecutor(this),
             )
         } ?: return null
@@ -103,12 +104,20 @@ class CaptureActivity : ComponentActivity() {
         val capture = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .build()
-        try {
-            provider.unbindAll()
-            provider.bindToLifecycle(this, selector, capture)
-        } catch (e: Exception) {
-            return null
+
+        // The camera may still be busy for a moment (e.g. right after another capture); try twice.
+        var bound = false
+        for (attempt in 0 until 2) {
+            try {
+                provider.unbindAll()
+                provider.bindToLifecycle(this, selector, capture)
+                bound = true
+                break
+            } catch (e: Exception) {
+                delay(1500)
+            }
         }
+        if (!bound) return null
         // Give the camera a moment to adjust to the light.
         delay(700)
 
@@ -133,43 +142,6 @@ class CaptureActivity : ComponentActivity() {
         return if (ok && file.exists()) file else null
     }
 
-    @SuppressLint("MissingPermission")
-    private suspend fun readLocation(): Location? {
-        val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED
-        val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED
-        if (!fine && !coarse) return null
-        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-
-        val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
-            .filter { runCatching { lm.isProviderEnabled(it) }.getOrDefault(false) }
-        val lastKnown = providers.mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
-            .maxByOrNull { it.time }
-
-        // Try for a fresh fix; fall back to the last known one.
-        val provider = when {
-            fine && LocationManager.GPS_PROVIDER in providers -> LocationManager.GPS_PROVIDER
-            LocationManager.NETWORK_PROVIDER in providers -> LocationManager.NETWORK_PROVIDER
-            else -> null
-        } ?: return lastKnown
-        val fresh = withTimeoutOrNull(FRESH_FIX_TIMEOUT_MS) {
-            suspendCancellableCoroutine<Location?> { cont ->
-                val signal = androidx.core.os.CancellationSignal()
-                cont.invokeOnCancellation { signal.cancel() }
-                LocationManagerCompat.getCurrentLocation(lm, provider, signal, ContextCompat.getMainExecutor(this@CaptureActivity)) {
-                    if (cont.isActive) cont.resume(it)
-                }
-            }
-        }
-        return fresh ?: lastKnown
-    }
-
-    private fun overridePendingTransitionCompat() {
-        @Suppress("DEPRECATION")
-        overridePendingTransition(0, 0)
-    }
-
     override fun onDestroy() {
         super.onDestroy()
         cameraExecutor.shutdown()
@@ -178,7 +150,7 @@ class CaptureActivity : ComponentActivity() {
     companion object {
         private const val EXTRA_TRIGGER = "trigger"
         private const val EXTRA_ATTEMPTS = "attempts"
-        private const val PHOTO_TIMEOUT_MS = 6_000L
+        private const val PHOTO_TIMEOUT_MS = 8_000L
         private const val LOCATION_TIMEOUT_MS = 6_000L
         private const val FRESH_FIX_TIMEOUT_MS = 4_500L
 

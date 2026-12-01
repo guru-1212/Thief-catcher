@@ -10,7 +10,11 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** App settings. The Gmail app password is stored encrypted with a key kept in the phone's secure hardware. */
+const val LOW_BATTERY_OFF = "off"
+const val LOW_BATTERY_AFTER_ALERT = "after_alert"
+const val LOW_BATTERY_ALWAYS = "always"
+
+/** App settings. Passwords / tokens are stored encrypted with a key kept in the phone's secure hardware. */
 class Prefs(context: Context) {
     private val sp = context.getSharedPreferences("phoneguard", Context.MODE_PRIVATE)
 
@@ -23,6 +27,40 @@ class Prefs(context: Context) {
         get() = sp.getInt("threshold", 1)
         set(v) = sp.edit().putInt("threshold", v.coerceIn(1, 3)).apply()
 
+    var lastCaptureAt: Long
+        get() = sp.getLong("lastCaptureAt", 0L)
+        set(v) = sp.edit().putLong("lastCaptureAt", v).apply()
+
+    /** Time of the last real alert (not a test). Used by the low-battery "after an alert" mode. */
+    var lastAlertAt: Long
+        get() = sp.getLong("lastAlertAt", 0L)
+        set(v) = sp.edit().putLong("lastAlertAt", v).apply()
+
+    // ---- Unlock after failing ----
+    var unlockAlertOn: Boolean
+        get() = sp.getBoolean("unlockAlertOn", true)
+        set(v) = sp.edit().putBoolean("unlockAlertOn", v).apply()
+
+    /** Wrong attempts since the last successful unlock (Android resets its own counter on unlock). */
+    var failsBeforeUnlock: Int
+        get() = sp.getInt("failsBeforeUnlock", 0)
+        set(v) = sp.edit().putInt("failsBeforeUnlock", v).apply()
+
+    var lastFailAt: Long
+        get() = sp.getLong("lastFailAt", 0L)
+        set(v) = sp.edit().putLong("lastFailAt", v).apply()
+
+    // ---- Low battery ----
+    var lowBatteryMode: String
+        get() = sp.getString("lowBatteryMode", LOW_BATTERY_AFTER_ALERT) ?: LOW_BATTERY_AFTER_ALERT
+        set(v) = sp.edit().putString("lowBatteryMode", v).apply()
+
+    /** True once the low-battery alert was sent; cleared when the phone is charged again. */
+    var lowBatterySent: Boolean
+        get() = sp.getBoolean("lowBatterySent", false)
+        set(v) = sp.edit().putBoolean("lowBatterySent", v).apply()
+
+    // ---- Email ----
     var emailOn: Boolean
         get() = sp.getBoolean("emailOn", false)
         set(v) = sp.edit().putBoolean("emailOn", v).apply()
@@ -34,10 +72,6 @@ class Prefs(context: Context) {
     var sendTo: String
         get() = sp.getString("sendTo", "") ?: ""
         set(v) = sp.edit().putString("sendTo", v.trim()).apply()
-
-    var lastCaptureAt: Long
-        get() = sp.getLong("lastCaptureAt", 0L)
-        set(v) = sp.edit().putLong("lastCaptureAt", v).apply()
 
     var appPassword: String
         get() = sp.getString("appPassword", null)?.let { Secret.decrypt(it) } ?: ""
@@ -52,6 +86,28 @@ class Prefs(context: Context) {
     fun recipient(): String = sendTo.ifBlank { gmailAddress }
 
     fun emailReady(): Boolean = emailOn && gmailAddress.contains("@") && hasAppPassword
+
+    // ---- Telegram ----
+    var telegramOn: Boolean
+        get() = sp.getBoolean("telegramOn", false)
+        set(v) = sp.edit().putBoolean("telegramOn", v).apply()
+
+    var telegramChatId: String
+        get() = sp.getString("telegramChatId", "") ?: ""
+        set(v) = sp.edit().putString("telegramChatId", v.trim()).apply()
+
+    var telegramToken: String
+        get() = sp.getString("telegramToken", null)?.let { Secret.decrypt(it) } ?: ""
+        set(v) {
+            val clean = v.trim()
+            sp.edit().putString("telegramToken", if (clean.isEmpty()) null else Secret.encrypt(clean)).apply()
+        }
+
+    val hasTelegramToken: Boolean get() = sp.getString("telegramToken", null) != null
+
+    fun telegramReady(): Boolean = telegramOn && hasTelegramToken && telegramChatId.isNotBlank()
+
+    fun anyAlertReady(): Boolean = emailReady() || telegramReady()
 }
 
 /** AES-GCM with a key that never leaves the Android Keystore. */

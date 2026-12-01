@@ -20,8 +20,21 @@ For the owner's (Guru's) own phone and friends' phones with their consent. Never
 4. UI (Compose, same style as PaisaTrack, indigo): Home (status, setup checklist, threshold, Test now, recent),
    Intruders list, detail (photo, map, resend, delete), Email settings (App Password help, test email).
 
+## Version 2 features (2026-12-01)
+- **Telegram alerts** (`data/Telegram.kt`): Bot API over HTTPS; sendPhoto with caption + sendLocation pin.
+  Token stored encrypted; "Find my chat ID" reads getUpdates after the user presses Start in their bot.
+- **Low battery last location** (`data/BatteryWorker.kt`): WorkManager every 15 min; at ≤10% and not charging sends
+  one alert (reset when charging or >20%). Modes: off / after_alert (default; only within 24 h of a real alert) /
+  always. Location needs "Allow all the time" (ACCESS_BACKGROUND_LOCATION); without it the alert has no location.
+- **Unlocked after failing** (`GuardAdminReceiver.onPasswordSucceeded`): if ≥ threshold wrong tries happened in the
+  last 30 min before a correct PIN/pattern, takes a photo with trigger UNLOCK_AFTER_FAIL. Android does not call
+  this for fingerprint/face unlock.
+- `data/AlertWorker.kt` replaced EmailWorker: sends email and Telegram separately, tracks each status, retries.
+- Room DB version 2 (migration adds telegramStatus, telegramError, note). Email tab is now "Alerts".
+
 ## Status (2026-12-01)
-- Version 1 written; not yet compiled when this note was written. CI builds the APK (see below).
+- v1 tested by Guru on his phone: working. v2 features above pushed; check CI result.
+- Version 1 pushed (commit 16e6ccf). CI run #1 passed: build + unit tests (debug build, signing secrets not set yet).
 - Not tested on a real phone yet. Things most likely to need fixes after real tests: brand-specific background
   limits (Xiaomi/Oppo/Vivo "Show on lock screen" / "pop-up windows while in background"), camera not opening while
   locked on some phones, front-camera photo too dark.

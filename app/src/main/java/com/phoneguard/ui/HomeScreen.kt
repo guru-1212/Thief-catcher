@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
@@ -59,6 +60,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.phoneguard.R
 import com.phoneguard.capture.CaptureActivity
 import com.phoneguard.capture.GuardAdminReceiver
+import com.phoneguard.capture.LocationHelper
+import com.phoneguard.data.LOW_BATTERY_AFTER_ALERT
+import com.phoneguard.data.LOW_BATTERY_ALWAYS
+import com.phoneguard.data.LOW_BATTERY_OFF
 import com.phoneguard.data.TRIGGER_TEST
 
 /** Everything the app needs, checked fresh each time the screen is shown. */
@@ -68,13 +73,14 @@ data class SetupState(
     val camera: Boolean,
     val overlay: Boolean,
     val location: Boolean,
+    val backgroundLocation: Boolean,
     val battery: Boolean,
-    val email: Boolean,
+    val alerts: Boolean,
 ) {
     val requiredDone: Boolean get() = screenLock && admin && camera && overlay
 }
 
-fun readSetup(context: Context, emailReady: Boolean): SetupState {
+fun readSetup(context: Context, alertsReady: Boolean): SetupState {
     fun granted(p: String) = ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
     val dpm = context.getSystemService(DevicePolicyManager::class.java)
     val km = context.getSystemService(KeyguardManager::class.java)
@@ -84,9 +90,10 @@ fun readSetup(context: Context, emailReady: Boolean): SetupState {
         admin = dpm?.isAdminActive(GuardAdminReceiver.component(context)) == true,
         camera = granted(Manifest.permission.CAMERA),
         overlay = Settings.canDrawOverlays(context),
-        location = granted(Manifest.permission.ACCESS_FINE_LOCATION) || granted(Manifest.permission.ACCESS_COARSE_LOCATION),
+        location = LocationHelper.hasForeground(context),
+        backgroundLocation = LocationHelper.hasBackground(context),
         battery = pm?.isIgnoringBatteryOptimizations(context.packageName) == true,
-        email = emailReady,
+        alerts = alertsReady,
     )
 }
 
@@ -96,6 +103,9 @@ fun HomeScreen(vm: GuardViewModel, openEmail: () -> Unit, openIntruders: () -> U
     val protectionOn by vm.protectionOn.collectAsStateWithLifecycle()
     val threshold by vm.threshold.collectAsStateWithLifecycle()
     val emailOn by vm.emailOn.collectAsStateWithLifecycle()
+    val telegramOn by vm.telegramOn.collectAsStateWithLifecycle()
+    val unlockAlertOn by vm.unlockAlertOn.collectAsStateWithLifecycle()
+    val lowBatteryMode by vm.lowBatteryMode.collectAsStateWithLifecycle()
     val items by vm.intrusions.collectAsStateWithLifecycle()
     val extra = LocalExtra.current
     val cs = MaterialTheme.colorScheme
@@ -103,7 +113,7 @@ fun HomeScreen(vm: GuardViewModel, openEmail: () -> Unit, openIntruders: () -> U
     // Re-check permissions when coming back from the phone's Settings.
     var refresh by remember { mutableIntStateOf(0) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refresh++ }
-    val setup = remember(refresh, emailOn) { readSetup(context, vm.prefs.emailReady()) }
+    val setup = remember(refresh, emailOn, telegramOn) { readSetup(context, vm.prefs.anyAlertReady()) }
     val active = protectionOn && setup.requiredDone
 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -161,10 +171,10 @@ fun HomeScreen(vm: GuardViewModel, openEmail: () -> Unit, openIntruders: () -> U
                         },
                     )
                 }
-                if (active && !setup.email) {
+                if (active && !setup.alerts) {
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        "Photos are saved on the phone. Set up email to also get them in your inbox.",
+                        "Photos are saved on the phone. Set up Telegram or email to also get them on another device.",
                         color = fg.copy(alpha = 0.85f),
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -225,10 +235,29 @@ fun HomeScreen(vm: GuardViewModel, openEmail: () -> Unit, openIntruders: () -> U
                     )
                 }
                 Divider()
+                if (lowBatteryMode != LOW_BATTERY_OFF) {
+                    SetupRow(
+                        done = setup.backgroundLocation, required = false,
+                        title = "Location \"all the time\"",
+                        subtitle = "Lets the low-battery alert include the location",
+                        action = "Allow",
+                    ) {
+                        if (!setup.location) {
+                            permissionLauncher.launch(
+                                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                            )
+                            Toast.makeText(context, "Allow location first, then tap again", Toast.LENGTH_LONG).show()
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            Toast.makeText(context, "Choose \"Allow all the time\"", Toast.LENGTH_LONG).show()
+                            permissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION))
+                        }
+                    }
+                    Divider()
+                }
                 SetupRow(
-                    done = setup.email, required = false,
-                    title = "Email alerts",
-                    subtitle = "Photo + location sent to your inbox",
+                    done = setup.alerts, required = false,
+                    title = "Telegram / email alerts",
+                    subtitle = "Photo + location sent to another device",
                     action = "Set up",
                 ) { openEmail() }
                 Divider()
@@ -268,6 +297,44 @@ fun HomeScreen(vm: GuardViewModel, openEmail: () -> Unit, openIntruders: () -> U
                         Pill("$n wrong ${if (n == 1) "try" else "tries"}", threshold == n) { vm.setThreshold(n) }
                     }
                 }
+            }
+        }
+
+        // Extra alerts
+        item {
+            PCard {
+                Text("Extra alerts", fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Unlocked after wrong tries")
+                        SmallText(
+                            "Photo + alert if the phone is unlocked right after $threshold or more wrong " +
+                                "${if (threshold == 1) "try" else "tries"} (PIN / pattern unlock only)",
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(checked = unlockAlertOn, onCheckedChange = { vm.setUnlockAlert(it) })
+                }
+                HorizontalDivider(Modifier.padding(vertical = 12.dp), color = cs.outlineVariant)
+                Text("Low battery (10%): send last location")
+                SmallText("Thieves often let the battery die. Checked every 15 minutes.")
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Pill("Off", lowBatteryMode == LOW_BATTERY_OFF) { vm.setLowBatteryMode(LOW_BATTERY_OFF) }
+                    Pill("After an alert", lowBatteryMode == LOW_BATTERY_AFTER_ALERT) {
+                        vm.setLowBatteryMode(LOW_BATTERY_AFTER_ALERT)
+                    }
+                    Pill("Always", lowBatteryMode == LOW_BATTERY_ALWAYS) { vm.setLowBatteryMode(LOW_BATTERY_ALWAYS) }
+                }
+                Spacer(Modifier.height(6.dp))
+                SmallText(
+                    when (lowBatteryMode) {
+                        LOW_BATTERY_AFTER_ALERT -> "Only within 24 hours after a wrong-password alert, so you are not alerted every day."
+                        LOW_BATTERY_ALWAYS -> "Every time the battery drops to 10% (once per charge)."
+                        else -> "Off."
+                    },
+                )
             }
         }
 

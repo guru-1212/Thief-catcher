@@ -5,9 +5,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -21,7 +21,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 
-enum class Tab { HOME, INTRUDERS, EMAIL }
+enum class Tab { HOME, INTRUDERS, ALERTS }
 
 @Composable
 fun AppRoot(vm: GuardViewModel) {
@@ -40,7 +40,7 @@ fun AppRoot(vm: GuardViewModel) {
     val items: List<Triple<Tab, String, ImageVector>> = listOf(
         Triple(Tab.HOME, "Home", Icons.Filled.Home),
         Triple(Tab.INTRUDERS, "Intruders", Icons.Filled.Face),
-        Triple(Tab.EMAIL, "Email", Icons.Filled.Email),
+        Triple(Tab.ALERTS, "Alerts", Icons.Filled.Notifications),
     )
     Scaffold(
         bottomBar = {
@@ -60,12 +60,12 @@ fun AppRoot(vm: GuardViewModel) {
             when (tab) {
                 Tab.HOME -> HomeScreen(
                     vm,
-                    openEmail = { tab = Tab.EMAIL },
+                    openEmail = { tab = Tab.ALERTS },
                     openIntruders = { tab = Tab.INTRUDERS },
                     openItem = { openId = it },
                 )
                 Tab.INTRUDERS -> IntrudersScreen(vm, openItem = { openId = it })
-                Tab.EMAIL -> EmailScreen(vm)
+                Tab.ALERTS -> AlertsScreen(vm)
             }
         }
     }
